@@ -95,6 +95,9 @@ Deno.test("synchronizes global Date and performance.now and restores globals", (
   try {
     assertStrictEquals(Date.now(), epoch);
     assertStrictEquals(new Date().getTime(), epoch);
+    assertStrictEquals(Date(), new Date().toString());
+    assertStrictEquals(new Date(2026, 0, 15).getFullYear(), 2026);
+    assertStrictEquals(new Date() instanceof realDate, true);
     assertStrictEquals(performance.now(), 0);
 
     let firedAt = -1;

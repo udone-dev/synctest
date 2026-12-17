@@ -2,6 +2,9 @@
   "name": "synctest",
   "type": "module",
   "sideEffects": false,
+  "udone": {
+    "experiments": ["packages"]
+  },
   "exports": {
     ".": "./src/bubble.ts",
     "./clock": "./src/clock.ts",

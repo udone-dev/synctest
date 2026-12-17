@@ -1,4 +1,4 @@
-import { createAudioStepper, type SteppableAudioContext } from "../src/audio.ts";
+import { AudioStepper, type SteppableAudioContext } from "../src/audio.ts";
 import { run, SynctestError } from "../src/bubble.ts";
 import { assertDeepEquals, assertRejects, assertStrictEquals } from "./assert_test.ts";
 
@@ -86,7 +86,7 @@ Deno.test("steps OfflineAudioContext deterministically across repeated runs", as
 
 Deno.test("rejects non-monotonic or out-of-range stepTo calls", async () => {
   const ctx = new FakeOfflineAudioContext(100, 100);
-  const stepper = createAudioStepper(ctx);
+  const stepper = new AudioStepper(ctx);
 
   await assertRejects(stepper.stepTo(0), SynctestError, "out of range");
   await assertRejects(stepper.stepTo(2), SynctestError, "out of range");

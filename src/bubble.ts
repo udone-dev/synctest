@@ -1,4 +1,4 @@
-import { AudioStepper, createAudioStepper } from "./audio.ts";
+import { AudioStepper } from "./audio.ts";
 import type { AudioBufferLike, SteppableAudioContext } from "./audio.ts";
 import { installGlobalClock, VirtualClock } from "./clock.ts";
 import type { ClockOptions } from "./clock.ts";
@@ -7,11 +7,9 @@ import { createTrackedWorker, trackChannel } from "./worker.ts";
 import type { BubbleTracker, MessageEndpoint, TrackedChannelPair, TrackedWorker } from "./worker.ts";
 
 export {
-  AudioStepper,
   BubbleClosedError,
   DeadlockError,
   SynctestError,
-  VirtualClock,
 };
 export type {
   AudioBufferLike,
@@ -75,12 +73,6 @@ export class Bubble implements BubbleTracker {
         }
       }
     };
-  }
-
-  /** Tracks an external Promise as in-flight bubble work until it settles. */
-  track<T>(promise: Promise<T>): Promise<T> {
-    const done = this.beginWork();
-    return promise.finally(done);
   }
 
   /**
@@ -173,7 +165,7 @@ export class Bubble implements BubbleTracker {
   /** Creates an AudioStepper bound to this bubble. */
   audio<TBuffer = AudioBufferLike>(ctx: SteppableAudioContext<TBuffer>): AudioStepper<TBuffer> {
     this.assertOpen();
-    return createAudioStepper(ctx, this);
+    return new AudioStepper(ctx, this);
   }
 
   /** Marks the bubble closed; subsequent operations throw BubbleClosedError. */

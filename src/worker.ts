@@ -27,74 +27,11 @@ export class WorkerRpcError extends SynctestError {
   }
 }
 
-interface TrackedMessageEnvelope {
-  readonly __synctestMsg: true;
-  readonly payload: unknown;
-}
-
-function isTrackedEnvelope(data: unknown): data is TrackedMessageEnvelope {
-  return (
-    typeof data === "object" &&
-    data !== null &&
-    "__synctestMsg" in data &&
-    (data as { readonly __synctestMsg?: unknown }).__synctestMsg === true
-  );
-}
-
 /** Message endpoint whose posted messages are tracked by a bubble until delivered. */
 export interface TrackedEndpoint {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   onMessage(listener: (data: unknown) => void): () => void;
   close(): void;
-}
-
-/**
- * Wraps a MessageEndpoint so each outbound message marks in-flight bubble work
- * until the corresponding message event is delivered and its microtasks flush.
- */
-export function trackEndpoint(endpoint: MessageEndpoint, tracker: BubbleTracker): TrackedEndpoint {
-  const pendingDeliveries: (() => void)[] = [];
-  const listeners: Set<(data: unknown) => void> = new Set();
-
-  const onEvent = (event: MessageEvent<unknown>): void => {
-    const data = isTrackedEnvelope(event.data) ? event.data.payload : event.data;
-    const release = pendingDeliveries.shift();
-    for (const listener of [...listeners]) {
-      listener(data);
-    }
-    if (release !== undefined) {
-      queueMicrotask(release);
-    }
-  };
-
-  endpoint.addEventListener("message", onEvent);
-
-  return {
-    postMessage(message: unknown, transfer?: Transferable[]): void {
-      const done = tracker.beginWork();
-      pendingDeliveries.push(done);
-      const envelope: TrackedMessageEnvelope = { __synctestMsg: true, payload: message };
-      if (transfer !== undefined) {
-        endpoint.postMessage(envelope, transfer);
-      } else {
-        endpoint.postMessage(envelope);
-      }
-    },
-    onMessage(listener: (data: unknown) => void): () => void {
-      listeners.add(listener);
-      return (): void => {
-        listeners.delete(listener);
-      };
-    },
-    close(): void {
-      endpoint.removeEventListener("message", onEvent);
-      listeners.clear();
-      while (pendingDeliveries.length > 0) {
-        const release = pendingDeliveries.shift();
-        release?.();
-      }
-    },
-  };
 }
 
 /** A MessageChannel pair whose ports are both tracked by a synctest bubble. */
@@ -122,10 +59,9 @@ export function trackChannel(
   ): TrackedEndpoint => {
     const listeners: Set<(data: unknown) => void> = new Set();
     const onEvent = (event: MessageEvent<unknown>): void => {
-      const data = isTrackedEnvelope(event.data) ? event.data.payload : event.data;
       const release = inboundQueue.shift();
       for (const listener of [...listeners]) {
-        listener(data);
+        listener(event.data);
       }
       if (release !== undefined) {
         queueMicrotask(release);
@@ -138,11 +74,10 @@ export function trackChannel(
       postMessage(message: unknown, transfer?: Transferable[]): void {
         const done = tracker.beginWork();
         outboundQueue.push(done);
-        const envelope: TrackedMessageEnvelope = { __synctestMsg: true, payload: message };
         if (transfer !== undefined) {
-          sendPort.postMessage(envelope, transfer);
+          sendPort.postMessage(message, transfer);
         } else {
-          sendPort.postMessage(envelope);
+          sendPort.postMessage(message);
         }
       },
       onMessage(listener: (data: unknown) => void): () => void {

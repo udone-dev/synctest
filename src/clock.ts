@@ -231,24 +231,27 @@ export function installGlobalClock(clock: VirtualClock): () => void {
     },
   });
 
-  class FakeDate extends RealDate {
-    constructor(...args: readonly unknown[]) {
-      if (args.length === 0) {
-        super(clock.epochNow());
-      } else {
-        super(...(args as [string | number | Date]));
+  const fakeDate = new Proxy(RealDate, {
+    construct(target, args, newTarget): Date {
+      return args.length === 0
+        ? Reflect.construct(target, [clock.epochNow()], newTarget)
+        : Reflect.construct(target, args, newTarget);
+    },
+    apply(): string {
+      return new RealDate(clock.epochNow()).toString();
+    },
+    get(target, prop, receiver): unknown {
+      if (prop === "now") {
+        return (): number => clock.epochNow();
       }
-    }
-
-    static override now(): number {
-      return clock.epochNow();
-    }
-  }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
 
   Object.defineProperty(globalThis, "Date", {
     configurable: true,
     writable: true,
-    value: FakeDate,
+    value: fakeDate,
   });
 
   Object.defineProperty(perf, "now", {

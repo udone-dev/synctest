@@ -14,13 +14,13 @@ test("steps real OfflineAudioContext deterministically across repeated runs", as
 
       const stepper = t.audio(ctx);
       await stepper.stepTo(0.25);
-      src.offset.setValueAtTime(0.5, 0.25);
+      src.offset.setValueAtTime(0.5, ctx.currentTime);
       await stepper.stepTo(0.5);
-      src.offset.setValueAtTime(0.75, 0.5);
+      src.offset.setValueAtTime(0.75, ctx.currentTime);
 
       const buffer = await stepper.finish();
       const ch = buffer.getChannelData(0);
-      return [ch[0], ch[1200], ch[2400], ch[4799]];
+      return [ch[0], ch[1600], ch[3200], ch[4799]];
     });
   };
 

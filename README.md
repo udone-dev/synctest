@@ -12,7 +12,7 @@ Everything started inside `synctest.test(t, async () => ...)` shares one virtual
     "experiments": ["packages"]
   },
   "dependencies": {
-    "synctest": "github:udone-dev/synctest#semver:^0.2.0"
+    "synctest": "github:udone-dev/synctest#semver:^0.3.0"
   }
 }
 ```
@@ -46,16 +46,20 @@ Plain `AudioContext` and `OfflineAudioContext` (including `AnalyserNode` and `Au
 ```ts
 test("audio and timers advance together", async (t) => {
   await synctest.test(t, async () => {
-    const ctx = new OfflineAudioContext(1, 4800, 4800);
+    const ctx = new AudioContext({ sampleRate: 4800 });
     const src = ctx.createConstantSource();
     src.offset.setValueAtTime(0.25, 0);
-    src.connect(ctx.destination);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 128;
+    src.connect(analyser);
+    analyser.connect(ctx.destination);
     src.start(0);
     setTimeout(() => src.offset.setValueAtTime(0.75, ctx.currentTime), 250);
 
-    const rendering = ctx.startRendering();
-    await synctest.sleep(1_000);
-    const buffer = await rendering;
+    await synctest.sleep(500);
+    const data = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(data);
+    await ctx.close();
   });
 });
 ```

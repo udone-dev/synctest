@@ -1,21 +1,19 @@
 import { SynctestError } from "./errors.ts";
 
+export { SynctestError };
+
 /** Minimal test context shape accepted by synctest.test (e.g., udone:test's TestContext). */
 export interface TestContextLike {
   readonly name: string;
 }
 
-interface BroadcastMessage {
-  readonly type: string;
-  readonly msgId?: string;
-  readonly id?: string;
-  readonly workerId?: string;
-  readonly timerId?: number;
-  readonly fireAt?: number;
-  readonly now?: number;
-  readonly fireId?: string;
-  readonly error?: { readonly message?: string; readonly stack?: string };
-}
+type BroadcastMessage =
+  | { readonly type: "sent"; readonly msgId: string }
+  | { readonly type: "delivered"; readonly id: string }
+  | { readonly type: "schedule"; readonly workerId: string; readonly timerId: number; readonly fireAt: number }
+  | { readonly type: "cancel"; readonly workerId: string; readonly timerId: number }
+  | { readonly type: "closed"; readonly workerId: string }
+  | { readonly type: "error"; readonly error: { readonly message?: string; readonly stack?: string } | string };
 
 interface Envelope {
   readonly __udoneSynctest: string;
@@ -24,9 +22,18 @@ interface Envelope {
   readonly payload: unknown;
 }
 
-interface VirtualTimerEntry {
-  readonly key: string;
+interface WorkerInitConfig {
+  readonly bubbleId: string;
+  readonly initId: string;
   readonly workerId: string;
+  readonly now: number;
+  readonly preludePath: string;
+  readonly preludeAbsUrl: string;
+}
+
+interface PageTimerEntry {
+  readonly kind: "page";
+  readonly key: string;
   readonly timerId: number;
   readonly fireAt: number;
   readonly seq: number;
@@ -36,8 +43,19 @@ interface VirtualTimerEntry {
   readonly args: unknown[];
 }
 
+interface WorkerTimerEntry {
+  readonly kind: "worker";
+  readonly key: string;
+  readonly workerId: string;
+  readonly timerId: number;
+  readonly fireAt: number;
+  readonly seq: number;
+}
+
+type VirtualTimerEntry = PageTimerEntry | WorkerTimerEntry;
+
 interface TrackedWorkerEntry {
-  readonly worker: Worker;
+  readonly terminate: () => void;
   readonly initId: string;
   readonly pendingFires: Set<string>;
 }
@@ -45,6 +63,7 @@ interface TrackedWorkerEntry {
 const realDate = globalThis.Date;
 const realMessageChannel = globalThis.MessageChannel;
 const realWorker = globalThis.Worker;
+const realSharedWorker = typeof globalThis.SharedWorker === "function" ? globalThis.SharedWorker : null;
 const realPortPostMessage = typeof MessagePort !== "undefined" ? MessagePort.prototype.postMessage : null;
 const realPortOnMessageDesc = typeof MessagePort !== "undefined"
   ? Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage") ?? null
@@ -58,9 +77,13 @@ const realWorkerOnMessageDesc = typeof realWorker === "function"
 const realWorkerAddEventListener = typeof realWorker === "function" ? realWorker.prototype.addEventListener : null;
 const realWorkerRemoveEventListener = typeof realWorker === "function" ? realWorker.prototype.removeEventListener : null;
 const realWorkerTerminate = typeof realWorker === "function" ? realWorker.prototype.terminate : null;
+const realCreateObjectURL = typeof URL !== "undefined" ? URL.createObjectURL.bind(URL) : null;
+const realRevokeObjectURL = typeof URL !== "undefined" ? URL.revokeObjectURL.bind(URL) : null;
 const { setTimeout: realSetTimeout } = globalThis;
 
-const PRELUDE_PATH = new URL("./worker_prelude.js", import.meta.url).pathname;
+const PRELUDE_URL = new URL("./worker_prelude.js", import.meta.url);
+const PRELUDE_PATH = PRELUDE_URL.pathname;
+const PRELUDE_ABS_URL = PRELUDE_URL.href;
 
 let bubbleSeq = 0;
 let activeBubble: CoordinatorBubble | null = null;
@@ -86,6 +109,59 @@ function yieldMacrotask(): Promise<void> {
   });
 }
 
+function parseBroadcastMessage(raw: unknown): BroadcastMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  switch (obj.type) {
+    case "sent":
+      return typeof obj.msgId === "string" ? { type: "sent", msgId: obj.msgId } : null;
+    case "delivered":
+      return typeof obj.id === "string" ? { type: "delivered", id: obj.id } : null;
+    case "schedule":
+      return typeof obj.workerId === "string" && typeof obj.timerId === "number" && typeof obj.fireAt === "number"
+        ? { type: "schedule", workerId: obj.workerId, timerId: obj.timerId, fireAt: obj.fireAt }
+        : null;
+    case "cancel":
+      return typeof obj.workerId === "string" && typeof obj.timerId === "number"
+        ? { type: "cancel", workerId: obj.workerId, timerId: obj.timerId }
+        : null;
+    case "closed":
+      return typeof obj.workerId === "string" ? { type: "closed", workerId: obj.workerId } : null;
+    case "error": {
+      if (typeof obj.error === "string") return { type: "error", error: obj.error };
+      if (obj.error && typeof obj.error === "object") {
+        const err = obj.error as { readonly message?: unknown; readonly stack?: unknown };
+        return {
+          type: "error",
+          error: {
+            message: typeof err.message === "string" ? err.message : undefined,
+            stack: typeof err.stack === "string" ? err.stack : undefined,
+          },
+        };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+function dataURLToBlob(dataURL: string): Blob | null {
+  const comma = dataURL.indexOf(",");
+  if (comma < 0) return null;
+  const meta = dataURL.slice(5, comma);
+  const body = dataURL.slice(comma + 1);
+  const isBase64 = meta.endsWith(";base64");
+  const mime = (isBase64 ? meta.slice(0, -7) : meta) || "text/javascript";
+  if (isBase64) {
+    const bin = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+  return new Blob([decodeURIComponent(body)], { type: mime });
+}
+
 function isEnvelope(data: unknown, bubbleId: string): data is Envelope {
   if (!data || typeof data !== "object") return false;
   return (data as { __udoneSynctest?: unknown }).__udoneSynctest === bubbleId;
@@ -102,12 +178,15 @@ class CoordinatorBubble {
   private generation = 0;
   private readonly idleWaiters: (() => void)[] = [];
   private readonly timers = new Map<string, VirtualTimerEntry>();
-  private activeTimer: VirtualTimerEntry | null = null;
+  private activeTimer: PageTimerEntry | null = null;
   private nextTimerId = 1;
   private nextTimerSeq = 1;
   private msgSeq = 0;
   private workerSeq = 0;
   private readonly workers = new Map<string, TrackedWorkerEntry>();
+  private readonly trackedPorts = new WeakSet<MessagePort>();
+  private readonly blobMap = new Map<string, Blob>();
+  private readonly helperBlobURLs: string[] = [];
   private disposed = false;
   private restoreFns: (() => void)[] = [];
 
@@ -115,7 +194,7 @@ class CoordinatorBubble {
     this.onError = onError;
     this.bubbleId = `b${++bubbleSeq}_${Math.random().toString(36).slice(2, 10)}`;
     this.bc = new BroadcastChannel(`udone-synctest-${this.bubbleId}`);
-    this.bc.onmessage = (ev: MessageEvent) => this.onBroadcast(ev.data as BroadcastMessage);
+    this.bc.onmessage = (ev: MessageEvent) => this.onBroadcast(parseBroadcastMessage(ev.data));
   }
 
   private onSent(id: string | undefined): void {
@@ -137,45 +216,39 @@ class CoordinatorBubble {
     }
   }
 
-  private onBroadcast(msg: BroadcastMessage | null | undefined): void {
-    if (this.disposed || !msg || typeof msg !== "object") return;
+  private onBroadcast(msg: BroadcastMessage | null): void {
+    if (this.disposed || msg === null) return;
     switch (msg.type) {
       case "sent":
         this.onSent(msg.msgId);
         break;
       case "delivered":
         for (const w of this.workers.values()) {
-          if (msg.id) w.pendingFires.delete(msg.id);
+          w.pendingFires.delete(msg.id);
         }
         this.onDelivered(msg.id);
         break;
       case "schedule": {
-        if (!msg.workerId || msg.timerId === undefined || msg.fireAt === undefined) break;
         const key = `${msg.workerId}:${msg.timerId}`;
         this.timers.set(key, {
+          kind: "worker",
           key,
           workerId: msg.workerId,
           timerId: msg.timerId,
           fireAt: msg.fireAt,
           seq: this.nextTimerSeq++,
-          interval: null,
-          cancelled: false,
-          fn: () => {},
-          args: [],
         });
         break;
       }
       case "cancel":
-        if (msg.workerId && msg.timerId !== undefined) {
-          this.timers.delete(`${msg.workerId}:${msg.timerId}`);
-        }
+        this.timers.delete(`${msg.workerId}:${msg.timerId}`);
         break;
       case "closed":
-        if (msg.workerId) this.cleanupWorker(msg.workerId);
+        this.cleanupWorker(msg.workerId);
         break;
       case "error": {
         const info = msg.error;
-        if (info && typeof info.message === "string") {
+        if (typeof info === "object" && info !== null && typeof info.message === "string") {
           const err = new Error(info.message);
           if (info.stack) err.stack = info.stack;
           this.onError(err);
@@ -183,6 +256,10 @@ class CoordinatorBubble {
           this.onError(info);
         }
         break;
+      }
+      default: {
+        const unreachable: never = msg;
+        void unreachable;
       }
     }
   }
@@ -202,6 +279,73 @@ class CoordinatorBubble {
     w.pendingFires.clear();
   }
 
+  private wrapBlobWorker(blob: Blob, isModule: boolean, cfg: WorkerInitConfig): string | null {
+    if (!realCreateObjectURL) return null;
+    if (isModule) {
+      const cfgBlob = new Blob([`globalThis.__udoneSynctestConfig=${JSON.stringify(cfg)};`], {
+        type: "text/javascript",
+      });
+      const cfgURL = realCreateObjectURL(cfgBlob);
+      this.helperBlobURLs.push(cfgURL);
+      const wrapped = new Blob(
+        [`import ${JSON.stringify(cfgURL)};import ${JSON.stringify(PRELUDE_ABS_URL)};`, blob],
+        { type: "text/javascript" },
+      );
+      const wrappedURL = realCreateObjectURL(wrapped);
+      this.helperBlobURLs.push(wrappedURL);
+      return wrappedURL;
+    }
+    const wrapped = new Blob(
+      [
+        `globalThis.__udoneSynctestConfig=${JSON.stringify(cfg)};importScripts(${JSON.stringify(PRELUDE_ABS_URL)});`,
+        blob,
+      ],
+      { type: "text/javascript" },
+    );
+    const wrappedURL = realCreateObjectURL(wrapped);
+    this.helperBlobURLs.push(wrappedURL);
+    return wrappedURL;
+  }
+
+  private rewriteWorkerTarget(
+    scriptURL: string | URL,
+    isModule: boolean,
+    workerId: string,
+    initId: string,
+  ): { readonly targetURL: string; readonly tracked: boolean } {
+    const resolved = new URL(scriptURL, location.href);
+    // Check blob:/data: first because new URL("blob:http://localhost/...").origin === location.origin.
+    if (resolved.protocol === "blob:" || resolved.protocol === "data:") {
+      const blob = resolved.protocol === "blob:"
+        ? this.blobMap.get(resolved.toString()) ?? null
+        : dataURLToBlob(resolved.toString());
+      if (blob) {
+        const wrappedURL = this.wrapBlobWorker(blob, isModule, {
+          bubbleId: this.bubbleId,
+          initId,
+          workerId,
+          now: this.now,
+          preludePath: PRELUDE_PATH,
+          preludeAbsUrl: PRELUDE_ABS_URL,
+        });
+        if (wrappedURL) {
+          return { targetURL: wrappedURL, tracked: true };
+        }
+      }
+    } else if ((resolved.protocol === "http:" || resolved.protocol === "https:") && resolved.origin === location.origin) {
+      resolved.searchParams.set("__udone_prelude", PRELUDE_PATH);
+      resolved.searchParams.set("__udone_synctest", this.bubbleId);
+      resolved.searchParams.set("__udone_synctest_init", initId);
+      resolved.searchParams.set("__udone_synctest_worker", workerId);
+      resolved.searchParams.set("__udone_synctest_now", String(this.now));
+      if (!isModule) {
+        resolved.searchParams.set("__udone_prelude_classic", "1");
+      }
+      return { targetURL: resolved.toString(), tracked: true };
+    }
+    return { targetURL: resolved.toString(), tracked: false };
+  }
+
   install(): void {
     const bubble = this;
     const prevSetTimeout = globalThis.setTimeout;
@@ -211,6 +355,13 @@ class CoordinatorBubble {
     const prevDate = globalThis.Date;
     const prevPerfNow = performance.now;
     const prevWorker = globalThis.Worker;
+    const prevSharedWorker = realSharedWorker ? globalThis.SharedWorker : undefined;
+    const prevMessageChannel = globalThis.MessageChannel;
+    const prevAbortTimeout = typeof AbortSignal !== "undefined" ? AbortSignal.timeout : undefined;
+    const prevRAF = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame : undefined;
+    const prevCAF = typeof globalThis.cancelAnimationFrame === "function" ? globalThis.cancelAnimationFrame : undefined;
+    const prevCreateObj = realCreateObjectURL ? URL.createObjectURL : undefined;
+    const prevRevokeObj = realRevokeObjectURL ? URL.revokeObjectURL : undefined;
     const prevPortPost = realPortPostMessage ? MessagePort.prototype.postMessage : null;
     const prevPortOnMsg = realPortOnMessageDesc
       ? Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage") ?? null
@@ -226,6 +377,13 @@ class CoordinatorBubble {
       () => { globalThis.Date = prevDate; },
       () => { performance.now = prevPerfNow; },
       () => { if (prevWorker !== undefined) globalThis.Worker = prevWorker; },
+      () => { if (prevSharedWorker !== undefined) globalThis.SharedWorker = prevSharedWorker; },
+      () => { if (prevMessageChannel !== undefined) globalThis.MessageChannel = prevMessageChannel; },
+      () => { if (prevAbortTimeout !== undefined) AbortSignal.timeout = prevAbortTimeout; },
+      () => { if (prevRAF !== undefined) globalThis.requestAnimationFrame = prevRAF; },
+      () => { if (prevCAF !== undefined) globalThis.cancelAnimationFrame = prevCAF; },
+      () => { if (prevCreateObj !== undefined) URL.createObjectURL = prevCreateObj; },
+      () => { if (prevRevokeObj !== undefined) URL.revokeObjectURL = prevRevokeObj; },
       () => { if (prevPortPost) MessagePort.prototype.postMessage = prevPortPost; },
       () => { if (prevPortOnMsg) Object.defineProperty(MessagePort.prototype, "onmessage", prevPortOnMsg); },
       () => { if (prevPortAdd) MessagePort.prototype.addEventListener = prevPortAdd; },
@@ -259,8 +417,8 @@ class CoordinatorBubble {
       const timerId = bubble.nextTimerId++;
       const key = `page:${timerId}`;
       bubble.timers.set(key, {
+        kind: "page",
         key,
-        workerId: "page",
         timerId,
         fireAt: bubble.now + delay,
         seq: bubble.nextTimerSeq++,
@@ -276,7 +434,7 @@ class CoordinatorBubble {
       if (id === undefined) return;
       const key = `page:${id}`;
       const entry = bubble.timers.get(key);
-      if (entry) entry.cancelled = true;
+      if (entry && entry.kind === "page") entry.cancelled = true;
       bubble.timers.delete(key);
       if (bubble.activeTimer && bubble.activeTimer.key === key) {
         bubble.activeTimer.cancelled = true;
@@ -296,6 +454,52 @@ class CoordinatorBubble {
     }) as typeof setInterval;
     globalThis.clearInterval = cancelPageTimer as typeof clearInterval;
 
+    if (typeof AbortSignal !== "undefined" && typeof AbortController !== "undefined") {
+      AbortSignal.timeout = (ms: number): AbortSignal => {
+        const ac = new AbortController();
+        schedulePageTimer(
+          () => ac.abort(new DOMException("signal timed out", "TimeoutError")),
+          ms,
+          [],
+          null,
+        );
+        return ac.signal;
+      };
+    }
+
+    if (prevRAF) {
+      globalThis.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+        const delay = (Math.floor(bubble.now / 16) + 1) * 16 - bubble.now;
+        return schedulePageTimer(() => cb(bubble.now), delay, [], null);
+      };
+      globalThis.cancelAnimationFrame = (id: number): void => {
+        cancelPageTimer(id);
+      };
+    }
+
+    if (realCreateObjectURL && realRevokeObjectURL) {
+      URL.createObjectURL = (obj: Blob | MediaSource): string => {
+        const url = realCreateObjectURL(obj);
+        if (obj instanceof Blob) bubble.blobMap.set(url, obj);
+        return url;
+      };
+      URL.revokeObjectURL = (url: string): void => {
+        bubble.blobMap.delete(url);
+        realRevokeObjectURL(url);
+      };
+    }
+
+    if (typeof realMessageChannel === "function") {
+      const WrappedMessageChannel = function WrappedMessageChannel(): MessageChannel {
+        const ch = new realMessageChannel();
+        bubble.trackedPorts.add(ch.port1);
+        bubble.trackedPorts.add(ch.port2);
+        return ch;
+      } as unknown as typeof MessageChannel;
+      WrappedMessageChannel.prototype = realMessageChannel.prototype;
+      globalThis.MessageChannel = WrappedMessageChannel;
+    }
+
     const unwrappedEvents = new WeakMap<MessageEvent, MessageEvent>();
     const deliveredScheduled = new Set<string>();
 
@@ -306,6 +510,9 @@ class CoordinatorBubble {
       const env = event.data;
       if (env.now > bubble.now) {
         bubble.now = env.now;
+      }
+      if (event.ports) {
+        for (const p of event.ports) bubble.trackedPorts.add(p);
       }
       let clean = unwrappedEvents.get(event);
       if (!clean) {
@@ -375,6 +582,14 @@ class CoordinatorBubble {
         data: unknown,
         transferOrOptions?: StructuredSerializeOptions | Transferable[],
       ): void {
+        if (!bubble.trackedPorts.has(this)) {
+          if (arguments.length >= 2) {
+            realPortPostMessage.call(this, data, transferOrOptions as StructuredSerializeOptions);
+            return;
+          }
+          realPortPostMessage.call(this, data);
+          return;
+        }
         const msgId = `page:${++bubble.msgSeq}`;
         bubble.onSent(msgId);
         const env: Envelope = { __udoneSynctest: bubble.bubbleId, msgId, now: bubble.now, payload: data };
@@ -445,26 +660,23 @@ class CoordinatorBubble {
       const WrappedWorker = function WrappedWorker(scriptURL: string | URL, options?: WorkerOptions): Worker {
         const workerId = `w${++bubble.workerSeq}`;
         const initId = `${workerId}:init`;
-        const resolved = new URL(scriptURL, location.href);
-        let tracked = false;
-        if (resolved.origin === location.origin) {
-          tracked = true;
-          resolved.searchParams.set("__udone_prelude", PRELUDE_PATH);
-          resolved.searchParams.set("__udone_synctest", bubble.bubbleId);
-          resolved.searchParams.set("__udone_synctest_init", initId);
-          resolved.searchParams.set("__udone_synctest_worker", workerId);
-          resolved.searchParams.set("__udone_synctest_now", String(bubble.now));
-          if (!options || options.type !== "module") {
-            resolved.searchParams.set("__udone_prelude_classic", "1");
-          }
-          bubble.onSent(initId);
-        }
-        const w = options !== undefined
-          ? new realWorker(resolved.toString(), options)
-          : new realWorker(resolved.toString());
-        bubble.workers.set(workerId, { worker: w, initId: tracked ? initId : "", pendingFires: new Set() });
+        const isModule = options?.type === "module";
+        const { targetURL, tracked } = bubble.rewriteWorkerTarget(scriptURL, isModule, workerId, initId);
+        if (tracked) bubble.onSent(initId);
+        const w = options !== undefined ? new realWorker(targetURL, options) : new realWorker(targetURL);
+        bubble.workers.set(workerId, {
+          terminate: () => {
+            if (realWorkerTerminate) realWorkerTerminate.call(w);
+          },
+          initId: tracked ? initId : "",
+          pendingFires: new Set(),
+        });
 
         if (realWorkerAddEventListener) {
+          realWorkerAddEventListener.call(w, "message", (ev: Event) => {
+            const { msgId } = unwrapEvent(ev as MessageEvent);
+            if (msgId) scheduleDelivered(msgId);
+          });
           realWorkerAddEventListener.call(w, "error", (ev: Event) => {
             const errEv = ev as ErrorEvent;
             if (tracked) bubble.onDelivered(initId);
@@ -548,6 +760,38 @@ class CoordinatorBubble {
       WrappedWorker.prototype = realWorker.prototype;
       globalThis.Worker = WrappedWorker;
     }
+
+    if (realSharedWorker) {
+      const WrappedSharedWorker = function WrappedSharedWorker(
+        scriptURL: string | URL,
+        options?: string | WorkerOptions,
+      ): SharedWorker {
+        const workerId = `sw${++bubble.workerSeq}`;
+        const initId = `${workerId}:init`;
+        const isModule = typeof options === "object" && options?.type === "module";
+        const { targetURL, tracked } = bubble.rewriteWorkerTarget(scriptURL, isModule, workerId, initId);
+        if (tracked) bubble.onSent(initId);
+        const sw = options !== undefined
+          ? new realSharedWorker(targetURL, options)
+          : new realSharedWorker(targetURL);
+        bubble.trackedPorts.add(sw.port);
+        bubble.workers.set(workerId, {
+          terminate: () => {
+            sw.port.close();
+          },
+          initId: tracked ? initId : "",
+          pendingFires: new Set(),
+        });
+        sw.addEventListener("error", (ev: Event) => {
+          const errEv = ev as ErrorEvent;
+          if (tracked) bubble.onDelivered(initId);
+          bubble.onError(errEv.error ?? new Error(errEv.message || "SharedWorker error"));
+        });
+        return sw;
+      } as unknown as typeof SharedWorker;
+      WrappedSharedWorker.prototype = realSharedWorker.prototype;
+      globalThis.SharedWorker = WrappedSharedWorker;
+    }
   }
 
   async wait(): Promise<void> {
@@ -579,7 +823,7 @@ class CoordinatorBubble {
       if (!next) break;
       this.timers.delete(next.key);
       if (next.fireAt > this.now) this.now = next.fireAt;
-      if (next.workerId === "page") {
+      if (next.kind === "page") {
         this.activeTimer = next;
         try {
           next.fn(...next.args);
@@ -621,10 +865,13 @@ class CoordinatorBubble {
     this.disposed = true;
     for (const restore of this.restoreFns) restore();
     this.restoreFns = [];
-    for (const w of this.workers.values()) {
-      if (realWorkerTerminate) realWorkerTerminate.call(w.worker);
-    }
+    for (const w of this.workers.values()) w.terminate();
     this.workers.clear();
+    if (realRevokeObjectURL) {
+      for (const u of this.helperBlobURLs) realRevokeObjectURL(u);
+    }
+    this.helperBlobURLs.length = 0;
+    this.blobMap.clear();
     this.timers.clear();
     this.pending.clear();
     this.alreadyDelivered.clear();

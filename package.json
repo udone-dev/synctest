@@ -6,9 +6,7 @@
     "experiments": ["packages"]
   },
   "exports": {
-    ".": "./src/bubble.ts",
-    "./clock": "./src/clock.ts",
-    "./worker": "./src/worker.ts",
+    ".": "./src/synctest.ts",
     "./audio": "./src/audio.ts"
   }
 }

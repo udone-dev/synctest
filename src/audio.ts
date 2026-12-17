@@ -1,5 +1,9 @@
 import { SynctestError } from "./errors.ts";
-import type { BubbleTracker } from "./worker.ts";
+
+/** Optional in-flight work tracker notified while an audio step is rendering. */
+export interface AudioTracker {
+  beginWork(): () => void;
+}
 
 /**
  * Structural subset of AudioBuffer.
@@ -35,10 +39,10 @@ type StepperState<TBuffer> =
 export class AudioStepper<TBuffer = AudioBufferLike> {
   readonly durationSeconds: number;
   private readonly ctx: SteppableAudioContext<TBuffer>;
-  private readonly tracker: BubbleTracker | undefined;
+  private readonly tracker: AudioTracker | undefined;
   private state: StepperState<TBuffer> = { kind: "idle" };
 
-  constructor(ctx: SteppableAudioContext<TBuffer>, tracker?: BubbleTracker) {
+  constructor(ctx: SteppableAudioContext<TBuffer>, tracker?: AudioTracker) {
     if (!Number.isFinite(ctx.sampleRate) || ctx.sampleRate <= 0) {
       throw new SynctestError(`invalid sampleRate: ${String(ctx.sampleRate)}`);
     }

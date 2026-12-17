@@ -1,0 +1,11 @@
+{
+  "name": "synctest",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/bubble.ts",
+    "./clock": "./src/clock.ts",
+    "./worker": "./src/worker.ts",
+    "./audio": "./src/audio.ts"
+  }
+}

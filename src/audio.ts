@@ -1,10 +1,5 @@
 import { SynctestError } from "./errors.ts";
 
-/** Optional in-flight work tracker notified while an audio step is rendering. */
-export interface AudioTracker {
-  beginWork(): () => void;
-}
-
 /**
  * Structural subset of AudioBuffer.
  */
@@ -39,10 +34,9 @@ type StepperState<TBuffer> =
 export class AudioStepper<TBuffer = AudioBufferLike> {
   readonly durationSeconds: number;
   private readonly ctx: SteppableAudioContext<TBuffer>;
-  private readonly tracker: AudioTracker | undefined;
   private state: StepperState<TBuffer> = { kind: "idle" };
 
-  constructor(ctx: SteppableAudioContext<TBuffer>, tracker?: AudioTracker) {
+  constructor(ctx: SteppableAudioContext<TBuffer>) {
     if (!Number.isFinite(ctx.sampleRate) || ctx.sampleRate <= 0) {
       throw new SynctestError(`invalid sampleRate: ${String(ctx.sampleRate)}`);
     }
@@ -50,7 +44,6 @@ export class AudioStepper<TBuffer = AudioBufferLike> {
       throw new SynctestError(`invalid length: ${String(ctx.length)}`);
     }
     this.ctx = ctx;
-    this.tracker = tracker;
     this.durationSeconds = ctx.length / ctx.sampleRate;
   }
 
@@ -77,21 +70,16 @@ export class AudioStepper<TBuffer = AudioBufferLike> {
       );
     }
 
-    const done = this.tracker?.beginWork();
-    try {
-      const suspendPromise = this.ctx.suspend(seconds);
-      let render: Promise<TBuffer>;
-      if (this.state.kind === "idle") {
-        render = this.ctx.startRendering();
-      } else {
-        render = this.state.render;
-        await this.ctx.resume();
-      }
-      await suspendPromise;
-      this.state = { kind: "suspended", at: seconds, render };
-    } finally {
-      done?.();
+    const suspendPromise = this.ctx.suspend(seconds);
+    let render: Promise<TBuffer>;
+    if (this.state.kind === "idle") {
+      render = this.ctx.startRendering();
+    } else {
+      render = this.state.render;
+      await this.ctx.resume();
     }
+    await suspendPromise;
+    this.state = { kind: "suspended", at: seconds, render };
   }
 
   /**
@@ -101,20 +89,15 @@ export class AudioStepper<TBuffer = AudioBufferLike> {
     if (this.state.kind === "finished") {
       throw new SynctestError("audio rendering has already finished");
     }
-    const done = this.tracker?.beginWork();
-    try {
-      let render: Promise<TBuffer>;
-      if (this.state.kind === "idle") {
-        render = this.ctx.startRendering();
-      } else {
-        render = this.state.render;
-        await this.ctx.resume();
-      }
-      const buffer = await render;
-      this.state = { kind: "finished" };
-      return buffer;
-    } finally {
-      done?.();
+    let render: Promise<TBuffer>;
+    if (this.state.kind === "idle") {
+      render = this.ctx.startRendering();
+    } else {
+      render = this.state.render;
+      await this.ctx.resume();
     }
+    const buffer = await render;
+    this.state = { kind: "finished" };
+    return buffer;
   }
 }

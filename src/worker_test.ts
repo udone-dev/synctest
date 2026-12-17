@@ -1,8 +1,9 @@
-import { run } from "../src/bubble.ts";
-import { exposeWorker, WorkerRpcError } from "../src/worker.ts";
+import { test } from "udone:test";
+import { run } from "./bubble.ts";
+import { exposeWorker, WorkerRpcError } from "./worker.ts";
 import { assertRejects, assertStrictEquals } from "./assert_test.ts";
 
-Deno.test("tracks worker RPC in flight and advances to follow-up timer", async () => {
+test("tracks worker RPC in flight and advances to follow-up timer", async () => {
   const channel = new MessageChannel();
   const stopExpose = exposeWorker(channel.port2, {
     async ping(payload: unknown): Promise<string> {
@@ -43,7 +44,7 @@ Deno.test("tracks worker RPC in flight and advances to follow-up timer", async (
   }
 });
 
-Deno.test("propagates worker errors as WorkerRpcError", async () => {
+test("propagates worker errors as WorkerRpcError", async () => {
   const channel = new MessageChannel();
   const stopExpose = exposeWorker(channel.port2, {
     boom(): never {
@@ -74,7 +75,7 @@ Deno.test("propagates worker errors as WorkerRpcError", async () => {
   }
 });
 
-Deno.test("trackChannel delivers messages across ports", async () => {
+test("trackChannel delivers messages across ports", async () => {
   const raw = new MessageChannel();
 
   await run(async (t) => {

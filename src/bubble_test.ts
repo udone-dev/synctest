@@ -1,7 +1,8 @@
-import { BubbleClosedError, DeadlockError, run, SynctestError } from "../src/bubble.ts";
+import { test } from "udone:test";
+import { BubbleClosedError, DeadlockError, run, SynctestError } from "./bubble.ts";
 import { assertRejects, assertStrictEquals } from "./assert_test.ts";
 
-Deno.test("reconnects after 5s via t.wait() without waiting wall time", async () => {
+test("reconnects after 5s via t.wait() without waiting wall time", async () => {
   const wallStart = Date.now();
 
   const result = await run(async (t) => {
@@ -24,7 +25,7 @@ Deno.test("reconnects after 5s via t.wait() without waiting wall time", async ()
   assertStrictEquals(wallElapsed < 500, true, "completed without real 5s wait");
 });
 
-Deno.test("t.wait() settles in-flight work before advancing to the next timer", async () => {
+test("t.wait() settles in-flight work before advancing to the next timer", async () => {
   await run(async (t) => {
     let timerFired = false;
     let workCompleted = false;
@@ -46,7 +47,7 @@ Deno.test("t.wait() settles in-flight work before advancing to the next timer", 
   });
 });
 
-Deno.test("t.sleep() interleaves intermediate timers at exact virtual timestamps", async () => {
+test("t.sleep() interleaves intermediate timers at exact virtual timestamps", async () => {
   await run(async (t) => {
     const timestamps: number[] = [];
 
@@ -66,7 +67,7 @@ Deno.test("t.sleep() interleaves intermediate timers at exact virtual timestamps
   });
 });
 
-Deno.test("t.drain() throws DeadlockError on uncancelled interval", async () => {
+test("t.drain() throws DeadlockError on uncancelled interval", async () => {
   await run(async (t) => {
     setInterval(() => {}, 10);
 
@@ -74,7 +75,7 @@ Deno.test("t.drain() throws DeadlockError on uncancelled interval", async () => 
   }, { maxDrainSteps: 20 });
 });
 
-Deno.test("throws BubbleClosedError when bubble is used after run() exits", async () => {
+test("throws BubbleClosedError when bubble is used after run() exits", async () => {
   let leaked: { now(): number } | undefined;
 
   await run((t) => {

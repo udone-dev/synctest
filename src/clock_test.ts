@@ -1,8 +1,9 @@
-import { SynctestError } from "../src/errors.ts";
-import { installGlobalClock, VirtualClock } from "../src/clock.ts";
+import { test } from "udone:test";
+import { SynctestError } from "./errors.ts";
+import { installGlobalClock, VirtualClock } from "./clock.ts";
 import { assertDeepEquals, assertStrictEquals, assertThrows } from "./assert_test.ts";
 
-Deno.test("normalizes negative, NaN, and zero delays to 0", () => {
+test("normalizes negative, NaN, and zero delays to 0", () => {
   const cases = [
     { name: "zero", delay: 0 },
     { name: "negative", delay: -50 },
@@ -25,7 +26,7 @@ Deno.test("normalizes negative, NaN, and zero delays to 0", () => {
   }
 });
 
-Deno.test("runs timers in chronological and FIFO order", () => {
+test("runs timers in chronological and FIFO order", () => {
   const clock = new VirtualClock();
   const order: string[] = [];
 
@@ -40,7 +41,7 @@ Deno.test("runs timers in chronological and FIFO order", () => {
   assertStrictEquals(clock.now(), 100);
 });
 
-Deno.test("cancels pending timeout before and during batch execution", () => {
+test("cancels pending timeout before and during batch execution", () => {
   const clock = new VirtualClock();
   const order: string[] = [];
   let secondId = 0;
@@ -59,7 +60,7 @@ Deno.test("cancels pending timeout before and during batch execution", () => {
   assertStrictEquals(clock.pendingCount(), 0);
 });
 
-Deno.test("repeats setInterval until clearInterval", () => {
+test("repeats setInterval until clearInterval", () => {
   const clock = new VirtualClock();
   let count = 0;
   let id = 0;
@@ -77,14 +78,14 @@ Deno.test("repeats setInterval until clearInterval", () => {
   assertStrictEquals(clock.pendingCount(), 0);
 });
 
-Deno.test("rejects negative or non-finite advance duration", () => {
+test("rejects negative or non-finite advance duration", () => {
   const clock = new VirtualClock();
 
   assertThrows(() => clock.advance(-1), SynctestError, "finite and >= 0");
   assertThrows(() => clock.advance(Number.NaN), SynctestError, "finite and >= 0");
 });
 
-Deno.test("synchronizes global Date and performance.now and restores globals", () => {
+test("synchronizes global Date and performance.now and restores globals", () => {
   const realDate = globalThis.Date;
   const realSetTimeout = globalThis.setTimeout;
   const realPerfNow = globalThis.performance.now;

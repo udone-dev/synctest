@@ -516,6 +516,8 @@ test("restores page globals after synctest.test exits even on error", async (t) 
   const origSetTimeout = globalThis.setTimeout;
   const origWorker = globalThis.Worker;
   const origAbortTimeout = AbortSignal.timeout;
+  const origAudioContext = globalThis.AudioContext;
+  const origOfflineAudioContext = globalThis.OfflineAudioContext;
 
   await assertRejects(
     synctest.test(t, async () => {
@@ -529,4 +531,155 @@ test("restores page globals after synctest.test exits even on error", async (t) 
   assertStrictEquals(globalThis.setTimeout, origSetTimeout);
   assertStrictEquals(globalThis.Worker, origWorker);
   assertStrictEquals(AbortSignal.timeout, origAbortTimeout);
+  assertStrictEquals(globalThis.AudioContext, origAudioContext);
+  assertStrictEquals(globalThis.OfflineAudioContext, origOfflineAudioContext);
+});
+
+test("advances OfflineAudioContext deterministically with setTimeout during synctest.sleep", async (t) => {
+  const renderOnce = async (): Promise<readonly number[]> => {
+    let samples: readonly number[] = [];
+    await synctest.test(t, async () => {
+      const ctx = new OfflineAudioContext(1, 4800, 4800);
+      const src = ctx.createConstantSource();
+      src.offset.setValueAtTime(0.25, 0);
+      src.connect(ctx.destination);
+      src.start(0);
+      setTimeout(() => src.offset.setValueAtTime(0.5, ctx.currentTime), 250);
+      setTimeout(() => src.offset.setValueAtTime(0.75, ctx.currentTime), 500);
+      const rendering = ctx.startRendering();
+
+      await synctest.sleep(1000);
+      const buf = await rendering;
+
+      const ch = buf.getChannelData(0);
+      samples = [ch[0], ch[1600], ch[3200], ch[4799]];
+    });
+    return samples;
+  };
+
+  const first = await renderOnce();
+  const second = await renderOnce();
+
+  assertDeepEquals(first, second);
+  assertStrictEquals(first[0], 0.25);
+  assertStrictEquals(first[1], 0.5);
+  assertStrictEquals(first[2], 0.75);
+  assertStrictEquals(first[3], 0.75);
+});
+
+test("steps OfflineAudioContext across sequential synctest.sleep calls", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new OfflineAudioContext(1, 4800, 4800);
+    const src = ctx.createConstantSource();
+    src.offset.setValueAtTime(0.2, 0);
+    src.connect(ctx.destination);
+    src.start(0);
+    const rendering = ctx.startRendering();
+
+    await synctest.sleep(250);
+    src.offset.setValueAtTime(0.8, ctx.currentTime);
+    await synctest.sleep(750);
+    const buf = await rendering;
+
+    const ch = buf.getChannelData(0);
+    assertStrictEquals(ch[0], Math.fround(0.2));
+    assertStrictEquals(ch[4799], Math.fround(0.8));
+  });
+});
+
+test("reflects Worker timer param updates in OfflineAudioContext", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new OfflineAudioContext(1, 4800, 4800);
+    const src = ctx.createConstantSource();
+    src.offset.setValueAtTime(0.1, 0);
+    src.connect(ctx.destination);
+    src.start(0);
+    const w = new Worker(new URL("./testdata/echo_worker.ts", import.meta.url), { type: "module" });
+    w.onmessage = () => {
+      src.offset.setValueAtTime(0.9, ctx.currentTime);
+    };
+    w.postMessage({ id: 1, delay: 250 });
+    const rendering = ctx.startRendering();
+
+    await synctest.sleep(1000);
+    const buf = await rendering;
+
+    const ch = buf.getChannelData(0);
+    assertStrictEquals(ch[0], Math.fround(0.1));
+    assertStrictEquals(ch[4799], Math.fround(0.9));
+    w.terminate();
+  });
+});
+
+test("advances plain AudioContext currentTime and AnalyserNode in virtual time", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new AudioContext({ sampleRate: 4800 });
+    const src = ctx.createConstantSource();
+    src.offset.setValueAtTime(0.4, 0);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 128;
+    src.connect(analyser);
+    analyser.connect(ctx.destination);
+    src.start(0);
+
+    await synctest.sleep(500);
+
+    assertStrictEquals(ctx instanceof AudioContext, true);
+    assertStrictEquals(ctx.state, "running");
+    assertStrictEquals(ctx.currentTime >= 0.5, true);
+    const data = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(data);
+    assertStrictEquals(Math.round(data[0] * 100) / 100, 0.4);
+    await ctx.close();
+  });
+});
+
+test("pauses and stops AudioContext currentTime on suspend, resume, and close", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new AudioContext({ sampleRate: 4800 });
+
+    await synctest.sleep(200);
+    const t1 = ctx.currentTime;
+    assertStrictEquals(t1 >= 0.2, true);
+
+    await ctx.suspend();
+    assertStrictEquals(ctx.state, "suspended");
+    await synctest.sleep(500);
+    assertStrictEquals(ctx.currentTime, t1);
+
+    await ctx.resume();
+    assertStrictEquals(ctx.state, "running");
+    await synctest.sleep(200);
+    assertStrictEquals(ctx.currentTime > t1, true);
+
+    await ctx.close();
+    assertStrictEquals(ctx.state, "closed");
+    const t2 = ctx.currentTime;
+    await synctest.sleep(300);
+    assertStrictEquals(ctx.currentTime, t2);
+  });
+});
+
+test("runs real AudioWorkletNode on virtual AudioContext during synctest.sleep", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new AudioContext({ sampleRate: 4800 });
+    await ctx.audioWorklet.addModule(new URL("./testdata/meter_worklet.js", import.meta.url).href);
+    const src = ctx.createConstantSource();
+    src.offset.setValueAtTime(0.3, 0);
+    const worklet = new AudioWorkletNode(ctx, "meter-processor");
+    const seen: number[] = [];
+    worklet.port.onmessage = (e: MessageEvent<{ readonly value: number }>) => {
+      seen.push(Math.round(e.data.value * 100) / 100);
+    };
+    src.connect(worklet);
+    worklet.connect(ctx.destination);
+    src.start(0);
+
+    await synctest.sleep(100);
+    src.offset.setValueAtTime(0.6, ctx.currentTime);
+    await synctest.sleep(100);
+
+    assertDeepEquals(seen, [0.3, 0.6]);
+    await ctx.close();
+  });
 });

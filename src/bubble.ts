@@ -3,6 +3,8 @@ import type { AudioBufferLike, SteppableAudioContext } from "./audio.ts";
 import { installGlobalClock, VirtualClock } from "./clock.ts";
 import type { ClockOptions } from "./clock.ts";
 import { BubbleClosedError, DeadlockError, SynctestError } from "./errors.ts";
+import { sleep, test, wait } from "./synctest.ts";
+import type { TestContextLike } from "./synctest.ts";
 import { createTrackedWorker, trackChannel } from "./worker.ts";
 import type { BubbleTracker, MessageEndpoint, TrackedChannelPair, TrackedWorker } from "./worker.ts";
 
@@ -10,12 +12,16 @@ export {
   BubbleClosedError,
   DeadlockError,
   SynctestError,
+  sleep,
+  test,
+  wait,
 };
 export type {
   AudioBufferLike,
   BubbleTracker,
   ClockOptions,
   SteppableAudioContext,
+  TestContextLike,
   TrackedChannelPair,
   TrackedWorker,
 };

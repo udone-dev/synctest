@@ -19,6 +19,30 @@ Everything started inside `run(async (t) => ...)` shares one virtual clock (`set
 
 ## Quick start
 
+With `udone test`, `synctest.test(t, fn)` gives the page and any same-origin `Worker`s it starts one shared virtual clock (`setTimeout`, `setInterval`, `Date`, `performance.now`) without modifying worker code:
+
+```ts
+import { test } from "udone:test";
+import * as synctest from "synctest";
+
+test("worker echo", async (t) => {
+  await synctest.test(t, async () => {
+    const w = new Worker(new URL("./echo_worker.ts", import.meta.url), { type: "module" });
+    let reply: unknown = null;
+    w.onmessage = (e) => {
+      reply = e.data;
+    };
+    w.postMessage({ delay: 3000 });
+
+    await synctest.wait();        // settle microtasks & worker delivery without advancing time
+    await synctest.sleep(3_000);  // advance shared clock by 3000ms
+    w.terminate();
+  });
+});
+```
+
+Or use the lower-level `run(async (t) => ...)` bubble directly:
+
 ```ts
 import { run } from "synctest";
 

@@ -6,7 +6,6 @@
     "experiments": ["packages"]
   },
   "exports": {
-    ".": "./src/synctest.ts",
-    "./audio": "./src/audio.ts"
+    ".": "./src/synctest.ts"
   }
 }

@@ -1,11 +1,40 @@
-import { SynctestError } from "./errors.ts";
-
-export { SynctestError };
+/** Base error for synctest failures. */
+export class SynctestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SynctestError";
+  }
+}
 
 /** Minimal test context shape accepted by synctest.test (e.g., udone:test's TestContext). */
 export interface TestContextLike {
   readonly name: string;
 }
+
+interface OfflineAudioEntry {
+  readonly kind: "offline";
+  readonly ctx: OfflineAudioContext;
+  readonly durationSec: number;
+  state: "idle" | "armed" | "suspended" | "finished";
+  startedAtNow: number;
+  realRender: Promise<AudioBuffer> | null;
+  resolveRender: ((buf: AudioBuffer) => void) | null;
+  rejectRender: ((err: unknown) => void) | null;
+}
+
+interface RealtimeAudioEntry {
+  readonly kind: "realtime";
+  readonly ctx: OfflineAudioContext;
+  readonly durationSec: number;
+  state: "armed" | "suspended" | "finished";
+  readonly startedAtNow: number;
+  pausedAtNow: number | null;
+  pausedTotalMs: number;
+  virtualState: AudioContextState;
+  realRender: Promise<AudioBuffer> | null;
+}
+
+type ManagedAudioEntry = OfflineAudioEntry | RealtimeAudioEntry;
 
 type BroadcastMessage =
   | { readonly type: "sent"; readonly msgId: string }
@@ -79,6 +108,21 @@ const realWorkerRemoveEventListener = typeof realWorker === "function" ? realWor
 const realWorkerTerminate = typeof realWorker === "function" ? realWorker.prototype.terminate : null;
 const realCreateObjectURL = typeof URL !== "undefined" ? URL.createObjectURL.bind(URL) : null;
 const realRevokeObjectURL = typeof URL !== "undefined" ? URL.revokeObjectURL.bind(URL) : null;
+const realOfflineAudioContext = typeof globalThis.OfflineAudioContext === "function"
+  ? globalThis.OfflineAudioContext
+  : null;
+const realAudioContext = typeof globalThis.AudioContext === "function"
+  ? globalThis.AudioContext
+  : null;
+const realOfflineStartRendering = realOfflineAudioContext
+  ? realOfflineAudioContext.prototype.startRendering
+  : null;
+const realOfflineSuspend = realOfflineAudioContext
+  ? realOfflineAudioContext.prototype.suspend
+  : null;
+const realOfflineResume = realOfflineAudioContext
+  ? realOfflineAudioContext.prototype.resume
+  : null;
 const { setTimeout: realSetTimeout } = globalThis;
 
 const PRELUDE_URL = new URL("./worker_prelude.js", import.meta.url);
@@ -187,6 +231,8 @@ class CoordinatorBubble {
   private readonly trackedPorts = new WeakSet<MessagePort>();
   private readonly blobMap = new Map<string, Blob>();
   private readonly helperBlobURLs: string[] = [];
+  private readonly audioContexts: ManagedAudioEntry[] = [];
+  private readonly realtimeInstances = new WeakSet<object>();
   private disposed = false;
   private restoreFns: (() => void)[] = [];
 
@@ -362,6 +408,8 @@ class CoordinatorBubble {
     const prevCAF = typeof globalThis.cancelAnimationFrame === "function" ? globalThis.cancelAnimationFrame : undefined;
     const prevCreateObj = realCreateObjectURL ? URL.createObjectURL : undefined;
     const prevRevokeObj = realRevokeObjectURL ? URL.revokeObjectURL : undefined;
+    const prevOfflineAudioContext = realOfflineAudioContext ? globalThis.OfflineAudioContext : undefined;
+    const prevAudioContext = realAudioContext ? globalThis.AudioContext : undefined;
     const prevPortPost = realPortPostMessage ? MessagePort.prototype.postMessage : null;
     const prevPortOnMsg = realPortOnMessageDesc
       ? Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage") ?? null
@@ -384,6 +432,8 @@ class CoordinatorBubble {
       () => { if (prevCAF !== undefined) globalThis.cancelAnimationFrame = prevCAF; },
       () => { if (prevCreateObj !== undefined) URL.createObjectURL = prevCreateObj; },
       () => { if (prevRevokeObj !== undefined) URL.revokeObjectURL = prevRevokeObj; },
+      () => { if (prevOfflineAudioContext !== undefined) globalThis.OfflineAudioContext = prevOfflineAudioContext; },
+      () => { if (prevAudioContext !== undefined) globalThis.AudioContext = prevAudioContext; },
       () => { if (prevPortPost) MessagePort.prototype.postMessage = prevPortPost; },
       () => { if (prevPortOnMsg) Object.defineProperty(MessagePort.prototype, "onmessage", prevPortOnMsg); },
       () => { if (prevPortAdd) MessagePort.prototype.addEventListener = prevPortAdd; },
@@ -792,6 +842,173 @@ class CoordinatorBubble {
       WrappedSharedWorker.prototype = realSharedWorker.prototype;
       globalThis.SharedWorker = WrappedSharedWorker;
     }
+
+    if (realOfflineAudioContext && realOfflineStartRendering) {
+      const WrappedOfflineAudioContext = function WrappedOfflineAudioContext(
+        ...args: unknown[]
+      ): OfflineAudioContext {
+        // reason: forwarding overloaded OfflineAudioContext constructor signatures
+        const ctx = new (realOfflineAudioContext as unknown as new (...a: unknown[]) => OfflineAudioContext)(...args);
+        const entry: OfflineAudioEntry = {
+          kind: "offline",
+          ctx,
+          durationSec: ctx.length / ctx.sampleRate,
+          state: "idle",
+          startedAtNow: 0,
+          realRender: null,
+          resolveRender: null,
+          rejectRender: null,
+        };
+        bubble.audioContexts.push(entry);
+        ctx.startRendering = (): Promise<AudioBuffer> => {
+          if (entry.state !== "idle") {
+            return realOfflineStartRendering.call(ctx);
+          }
+          entry.startedAtNow = bubble.now;
+          entry.state = "armed";
+          return new Promise<AudioBuffer>((resolve, reject) => {
+            entry.resolveRender = resolve;
+            entry.rejectRender = reject;
+          });
+        };
+        return ctx;
+      } as unknown as typeof OfflineAudioContext;
+      WrappedOfflineAudioContext.prototype = realOfflineAudioContext.prototype;
+      globalThis.OfflineAudioContext = WrappedOfflineAudioContext;
+    }
+
+    if (realAudioContext && realOfflineAudioContext) {
+      const WrappedAudioContext = function WrappedAudioContext(
+        options?: AudioContextOptions,
+      ): AudioContext {
+        const sampleRate = options?.sampleRate ?? 48_000;
+        const ctx = new realOfflineAudioContext(2, Math.round(sampleRate * 60), sampleRate);
+        const entry: RealtimeAudioEntry = {
+          kind: "realtime",
+          ctx,
+          durationSec: ctx.length / ctx.sampleRate,
+          state: "armed",
+          startedAtNow: bubble.now,
+          pausedAtNow: null,
+          pausedTotalMs: 0,
+          virtualState: "running",
+          realRender: null,
+        };
+        bubble.audioContexts.push(entry);
+        bubble.realtimeInstances.add(ctx);
+        Object.defineProperties(ctx, {
+          baseLatency: { configurable: true, enumerable: true, value: 0 },
+          outputLatency: { configurable: true, enumerable: true, value: 0 },
+          state: {
+            configurable: true,
+            enumerable: true,
+            get(): AudioContextState {
+              return entry.virtualState;
+            },
+          },
+          suspend: {
+            configurable: true,
+            value(): Promise<void> {
+              if (entry.virtualState === "running") {
+                entry.pausedAtNow = bubble.now;
+                entry.virtualState = "suspended";
+                ctx.dispatchEvent(new Event("statechange"));
+              }
+              return Promise.resolve();
+            },
+          },
+          resume: {
+            configurable: true,
+            value(): Promise<void> {
+              if (entry.virtualState === "suspended") {
+                if (entry.pausedAtNow !== null) {
+                  entry.pausedTotalMs += bubble.now - entry.pausedAtNow;
+                  entry.pausedAtNow = null;
+                }
+                entry.virtualState = "running";
+                ctx.dispatchEvent(new Event("statechange"));
+              }
+              return Promise.resolve();
+            },
+          },
+          close: {
+            configurable: true,
+            value(): Promise<void> {
+              if (entry.virtualState !== "closed") {
+                entry.virtualState = "closed";
+                entry.state = "finished";
+                ctx.dispatchEvent(new Event("statechange"));
+              }
+              return Promise.resolve();
+            },
+          },
+          getOutputTimestamp: {
+            configurable: true,
+            value(): AudioTimestamp {
+              return { contextTime: ctx.currentTime, performanceTime: bubble.now };
+            },
+          },
+        });
+        // reason: OfflineAudioContext structurally backs AudioContext in virtual time
+        return ctx as unknown as AudioContext;
+      } as unknown as typeof AudioContext;
+      WrappedAudioContext.prototype = realAudioContext.prototype;
+      Object.defineProperty(WrappedAudioContext, Symbol.hasInstance, {
+        value: (inst: unknown): boolean =>
+          typeof inst === "object" &&
+          inst !== null &&
+          (bubble.realtimeInstances.has(inst) || inst instanceof realAudioContext),
+      });
+      globalThis.AudioContext = WrappedAudioContext;
+    }
+  }
+
+  private async advanceAudioTo(newNow: number): Promise<void> {
+    if (!realOfflineStartRendering || !realOfflineSuspend || !realOfflineResume) return;
+    let stepped = false;
+    for (const entry of this.audioContexts) {
+      if (this.disposed) return;
+      if (entry.state !== "armed" && entry.state !== "suspended") continue;
+      if (entry.kind === "realtime" && entry.virtualState !== "running") continue;
+
+      const elapsedSec = entry.kind === "offline"
+        ? (newNow - entry.startedAtNow) / 1000
+        : (newNow - entry.startedAtNow - entry.pausedTotalMs) / 1000;
+      if (elapsedSec <= 0) continue;
+
+      if (elapsedSec >= entry.durationSec) {
+        let buf: AudioBuffer;
+        if (entry.state === "armed") {
+          buf = await realOfflineStartRendering.call(entry.ctx);
+        } else {
+          if (!entry.realRender) {
+            throw new SynctestError("suspended OfflineAudioContext is missing render promise");
+          }
+          await realOfflineResume.call(entry.ctx);
+          buf = await entry.realRender;
+        }
+        entry.state = "finished";
+        if (entry.kind === "offline") {
+          entry.resolveRender?.(buf);
+        }
+        stepped = true;
+      } else if (elapsedSec > entry.ctx.currentTime) {
+        const suspendP = realOfflineSuspend.call(entry.ctx, elapsedSec);
+        if (entry.state === "armed") {
+          const renderP = realOfflineStartRendering.call(entry.ctx);
+          renderP.catch(() => {});
+          entry.realRender = renderP;
+        } else {
+          await realOfflineResume.call(entry.ctx);
+        }
+        await suspendP;
+        entry.state = "suspended";
+        stepped = true;
+      }
+    }
+    if (stepped) {
+      await yieldMacrotask();
+    }
   }
 
   async wait(): Promise<void> {
@@ -822,7 +1039,10 @@ class CoordinatorBubble {
       }
       if (!next) break;
       this.timers.delete(next.key);
-      if (next.fireAt > this.now) this.now = next.fireAt;
+      if (next.fireAt > this.now) {
+        this.now = next.fireAt;
+        await this.advanceAudioTo(this.now);
+      }
       if (next.kind === "page") {
         this.activeTimer = next;
         try {
@@ -855,7 +1075,10 @@ class CoordinatorBubble {
       await this.wait();
     }
     if (this.disposed) return;
-    if (target > this.now) this.now = target;
+    if (target > this.now) {
+      this.now = target;
+      await this.advanceAudioTo(this.now);
+    }
     this.bc.postMessage({ type: "sync", now: this.now });
     await this.wait();
   }
@@ -867,6 +1090,12 @@ class CoordinatorBubble {
     this.restoreFns = [];
     for (const w of this.workers.values()) w.terminate();
     this.workers.clear();
+    for (const entry of this.audioContexts) {
+      if (entry.kind === "offline" && (entry.state === "armed" || entry.state === "suspended")) {
+        entry.rejectRender?.(new SynctestError("synctest.test ended before OfflineAudioContext finished rendering"));
+      }
+    }
+    this.audioContexts.length = 0;
     if (realRevokeObjectURL) {
       for (const u of this.helperBlobURLs) realRevokeObjectURL(u);
     }

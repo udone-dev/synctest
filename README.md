@@ -1,8 +1,8 @@
 # synctest
 
-Deterministic virtual time across a browser page and its workers for `udone test`, inspired by Go's `testing/synctest`.
+Deterministic virtual time across a browser page, its workers, and Web Audio for `udone test`, inspired by Go's `testing/synctest`.
 
-Everything started inside `synctest.test(t, async () => ...)` shares one virtual clock (`setTimeout`, `setInterval`, `Date`, `performance.now`, `AbortSignal.timeout`, `requestAnimationFrame`) across the page and any `Worker` / `SharedWorker` (module, classic, `blob:`, `data:`, nested), with zero changes to worker code.
+Everything started inside `synctest.test(t, async () => ...)` shares one virtual clock (`setTimeout`, `setInterval`, `Date`, `performance.now`, `AbortSignal.timeout`, `requestAnimationFrame`, `AudioContext`, `OfflineAudioContext`) across the page and any `Worker` / `SharedWorker` (module, classic, `blob:`, `data:`, nested), with zero changes to app or worker code.
 
 ## Install (`udone`)
 
@@ -39,20 +39,33 @@ test("worker echo", async (t) => {
 });
 ```
 
-### `OfflineAudioContext` (`synctest/audio`)
+### Web Audio (`AudioContext` & `OfflineAudioContext`)
+
+Plain `AudioContext` and `OfflineAudioContext` (including `AnalyserNode` and `AudioWorkletNode`) advance automatically alongside JS timers when `synctest.sleep(ms)` runs:
 
 ```ts
-import { AudioStepper } from "synctest/audio";
+test("audio and timers advance together", async (t) => {
+  await synctest.test(t, async () => {
+    const ctx = new OfflineAudioContext(1, 4800, 4800);
+    const src = ctx.createConstantSource();
+    src.offset.setValueAtTime(0.25, 0);
+    src.connect(ctx.destination);
+    src.start(0);
+    setTimeout(() => src.offset.setValueAtTime(0.75, ctx.currentTime), 250);
 
-const audio = new OfflineAudioContext(1, 4800, 4800);
-const stepper = new AudioStepper(audio);
-await stepper.stepTo(0.5);
-const buffer = await stepper.finish();
+    const rendering = ctx.startRendering();
+    await synctest.sleep(1_000);
+    const buffer = await rendering;
+  });
+});
 ```
 
 ## Exports
 
-| Subpath | Contents |
+| Symbol | Description |
 |---|---|
-| `synctest` | `test`, `wait`, `sleep`, `SynctestError`, `TestContextLike` |
-| `synctest/audio` | `AudioStepper`, `AudioBufferLike`, `SteppableAudioContext` |
+| `test(t, fn)` | Runs `fn` inside a virtual-time bubble shared across page, workers, and Web Audio |
+| `wait()` | Settles microtasks and in-flight worker messages without advancing virtual time |
+| `sleep(ms)` | Advances virtual time by `ms` across timers, workers, and Web Audio |
+| `SynctestError` | Error thrown on invalid usage or bubble misuse |
+| `TestContextLike` | Minimal test context interface (`{ readonly name: string }`) |

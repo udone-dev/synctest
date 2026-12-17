@@ -12,7 +12,7 @@ Everything started inside `synctest.test(t, async () => ...)` shares one virtual
     "experiments": ["packages"]
   },
   "dependencies": {
-    "synctest": "github:udone-dev/synctest#semver:^0.1.0"
+    "synctest": "github:udone-dev/synctest#semver:^0.2.0"
   }
 }
 ```

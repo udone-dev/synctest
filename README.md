@@ -1,17 +1,10 @@
 # synctest
 
-Deterministic virtual time and bubble coordination for browser code, modeled on Go's `testing/synctest`.
+Deterministic virtual time and bubble coordination for browser code, inspired by Go's `testing/synctest`.
 
-## Exports
+Everything started inside `run(async (t) => ...)` shares one virtual clock (`setTimeout`, `setInterval`, `Date`, `performance.now`), and `t.wait()` advances virtual time only after microtasks and tracked worker/audio work settle.
 
-- `synctest` (`./src/bubble.ts`): `run`, `Bubble`, `SynctestError`, `DeadlockError`, `BubbleClosedError`
-- `synctest/clock` (`./src/clock.ts`): `VirtualClock`, `installGlobalClock`
-- `synctest/worker` (`./src/worker.ts`): `trackChannel`, `createTrackedWorker`, `exposeWorker`, `WorkerRpcError`
-- `synctest/audio` (`./src/audio.ts`): `AudioStepper`
-
-## Usage with udone
-
-This package is published by git tag (Go-style, no `version` field in `package.json`).
+## Install (`udone`)
 
 ```json
 {
@@ -23,3 +16,54 @@ This package is published by git tag (Go-style, no `version` field in `package.j
   }
 }
 ```
+
+## Quick start
+
+```ts
+import { run } from "synctest";
+
+await run(async (t) => {
+  let retries = 0;
+  setTimeout(() => {
+    retries++;
+  }, 5_000);
+
+  await t.wait(); // settles work, then jumps virtual time to 5000ms
+  console.log(retries, t.now()); // 1, 5000
+});
+```
+
+### Workers & `OfflineAudioContext`
+
+```ts
+import { run } from "synctest";
+import { exposeWorker } from "synctest/worker";
+
+const stop = exposeWorker(port2, {
+  ping: (msg) => `pong:${String(msg)}`,
+});
+
+await run(async (t) => {
+  const worker = t.worker(port1);
+  const reply = await worker.call<string>("ping", "hi");
+  worker.close();
+
+  const ctx = new OfflineAudioContext(1, 4800, 4800);
+  const stepper = t.audio(ctx);
+  await stepper.stepTo(0.25);
+  const buf = await stepper.finish();
+});
+
+stop();
+```
+
+## Exports
+
+| Subpath | Main APIs | Purpose |
+|---|---|---|
+| `synctest` | `run`, `Bubble`, `SynctestError`, `DeadlockError`, `BubbleClosedError` | Virtual-clock bubble (`settle`, `wait`, `sleep`, `drain`, `beginWork`) |
+| `synctest/clock` | `VirtualClock`, `installGlobalClock` | Standalone virtual clock and global timer/`Date`/`performance.now` patching |
+| `synctest/worker` | `exposeWorker`, `createTrackedWorker`, `trackChannel`, `WorkerRpcError` | Bubble-tracked worker RPC and `MessageChannel` |
+| `synctest/audio` | `AudioStepper` | Deterministic `OfflineAudioContext` `suspend(t)` / `resume()` stepping |
+
+See the JSDoc comments in `src/*.ts` for full signatures and options.

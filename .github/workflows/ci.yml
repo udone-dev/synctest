@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: udone-dev/udone
-          ref: udone-test
+          ref: main
           path: udone
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: udone-dev/udone
-          ref: udone-test
+          ref: main
           path: udone
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -205,7 +205,7 @@ jobs:
           	if err := os.MkdirAll(filepath.Join(appDir, "src"), 0o755); err != nil {
           		return err
           	}
-          	pkgCopy := filepath.Join(pkgDir, "synctest")
+          	pkgCopy := filepath.Join(pkgDir, "github.com", "udone-dev", "synctest")
           	if err := copyDirNoGit(synctestDir, pkgCopy); err != nil {
           		return err
           	}
@@ -218,7 +218,7 @@ jobs:
             "type": "module",
             "udone": { "experiments": ["packages"] },
             "dependencies": {
-              "synctest": "github:udone-dev/synctest#0000000000000000000000000000000000000000"
+              "github.com/udone-dev/synctest": "git:^0.4.0"
             }
           }`
           	declared, err := npm.ParseManifest([]byte(manifestJSON))
@@ -233,7 +233,7 @@ jobs:
             setTimeout(() => self.postMessage({ now: performance.now(), v: e.data }), 250);
           };`,
           		"src/smoke_test.ts": `import { test } from "udone:test";
-          import * as synctest from "synctest";
+          import * as synctest from "github.com/udone-dev/synctest";
 
           test("consumer package import coordinates Worker and AudioContext", async (t) => {
             await synctest.test(t, async () => {
@@ -263,10 +263,14 @@ jobs:
           	}
 
           	var pkg npm.Package
-          	pkg.ID = "synctest@0.0.0"
-          	pkg.Name = "synctest"
+          	pkg.ID = "github.com/udone-dev/synctest@0.0.0"
+          	pkg.Name = "github.com/udone-dev/synctest"
           	pkg.Version = "0.0.0"
-          	pkg.Dist.Tarball = "github:udone-dev/synctest#0000000000000000000000000000000000000000"
+          	pkg.Dist.Integrity = "h1:smoke"
+          	pkg.Git = &npm.GitDist{
+          		Repo:   "https://github.com/udone-dev/synctest.git",
+          		Commit: "0000000000000000000000000000000000000000",
+          	}
 
           	var buf bytes.Buffer
           	out := io.MultiWriter(os.Stdout, &buf)

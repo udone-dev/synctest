@@ -12,7 +12,7 @@ Everything started inside `synctest.test(t, async () => ...)` shares one virtual
     "experiments": ["packages"]
   },
   "dependencies": {
-    "synctest": "github:udone-dev/synctest#semver:^0.3.0"
+    "github.com/udone-dev/synctest": "git:^0.4.0"
   }
 }
 ```
@@ -21,7 +21,7 @@ Everything started inside `synctest.test(t, async () => ...)` shares one virtual
 
 ```ts
 import { test } from "udone:test";
-import * as synctest from "synctest";
+import * as synctest from "github.com/udone-dev/synctest";
 
 test("worker echo", async (t) => {
   await synctest.test(t, async () => {

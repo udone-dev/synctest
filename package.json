@@ -1,5 +1,5 @@
 {
-  "name": "synctest",
+  "name": "github.com/udone-dev/synctest",
   "type": "module",
   "sideEffects": false,
   "udone": {

@@ -2,9 +2,6 @@
   "name": "github.com/udone-dev/synctest",
   "type": "module",
   "sideEffects": false,
-  "udone": {
-    "experiments": ["packages"]
-  },
   "exports": {
     ".": "./src/synctest.ts"
   }

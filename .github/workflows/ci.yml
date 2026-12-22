@@ -43,10 +43,13 @@ jobs:
           )
 
           func main() {
-          	problems, err := ghpkg.Check(os.Args[1])
+          	problems, advice, err := ghpkg.Check(os.Args[1])
           	if err != nil {
           		fmt.Fprintf(os.Stderr, "ghpkg.Check: %v\n", err)
           		os.Exit(1)
+          	}
+          	for _, a := range advice {
+          		fmt.Fprintln(os.Stderr, "advice:", a)
           	}
           	for _, p := range problems {
           		fmt.Fprintln(os.Stderr, p)
@@ -209,7 +212,7 @@ jobs:
           	if err := copyDirNoGit(synctestDir, pkgCopy); err != nil {
           		return err
           	}
-          	if err := ghpkg.Prepare(pkgCopy); err != nil {
+          	if err := ghpkg.Prepare(ctx, pkgCopy, nil); err != nil {
           		return err
           	}
 

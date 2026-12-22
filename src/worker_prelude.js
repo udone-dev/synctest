@@ -33,6 +33,8 @@
       "__udone_synctest_init",
       "__udone_synctest_worker",
       "__udone_synctest_now",
+      // udone dev's mark on a module a worker runs, which gets no import map.
+      "__udone_worker",
     ]) {
       cleanURL.searchParams.delete(key);
     }

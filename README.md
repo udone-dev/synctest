@@ -69,7 +69,7 @@ test("audio and timers advance together", async (t) => {
 | Symbol | Description |
 |---|---|
 | `test(t, fn)` | Runs `fn` inside a virtual-time bubble shared across page, workers, and Web Audio |
-| `wait()` | Settles microtasks and in-flight worker messages without advancing virtual time |
+| `wait()` | Settles microtasks and in-flight worker messages without advancing virtual time; fails with a `SynctestError` naming what is still pending when nothing settles for 10 s of real time |
 | `sleep(ms)` | Advances virtual time by `ms` across timers, workers, and Web Audio |
 | `SynctestError` | Error thrown on invalid usage or bubble misuse |
 | `TestContextLike` | Minimal test context interface (`{ readonly name: string }`) |

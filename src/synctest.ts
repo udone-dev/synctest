@@ -84,6 +84,7 @@ interface WorkerTimerEntry {
 type VirtualTimerEntry = PageTimerEntry | WorkerTimerEntry;
 
 interface TrackedWorkerEntry {
+  readonly url: string;
   readonly terminate: () => void;
   readonly initId: string;
   readonly pendingFires: Set<string>;
@@ -123,7 +124,12 @@ const realOfflineSuspend = realOfflineAudioContext
 const realOfflineResume = realOfflineAudioContext
   ? realOfflineAudioContext.prototype.resume
   : null;
-const { setTimeout: realSetTimeout } = globalThis;
+const { setTimeout: realSetTimeout, clearTimeout: realClearTimeout } = globalThis;
+
+// waitLimitMs is how long, in real time, wait() waits while nothing in the
+// bubble settles before it fails: a worker stuck in a loop, or one whose
+// script did not load, would otherwise hang the test until its timeout.
+const waitLimitMs = 10_000;
 
 const PRELUDE_URL = new URL("./worker_prelude.js", import.meta.url);
 const PRELUDE_PATH = PRELUDE_URL.pathname;
@@ -131,6 +137,19 @@ const PRELUDE_ABS_URL = PRELUDE_URL.href;
 
 let bubbleSeq = 0;
 let activeBubble: CoordinatorBubble | null = null;
+
+// scriptName is a worker's script as a test names it: its path on this
+// origin, or the URL's scheme for a blob: or data: worker.
+function scriptName(scriptURL: string | URL): string {
+  const u = new URL(scriptURL, location.href);
+  // Before the origin: a blob: URL's origin is the page's.
+  if (u.protocol === "blob:" || u.protocol === "data:") return `a ${u.protocol} script`;
+  return u.origin === location.origin ? u.pathname : u.href;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
 
 function yieldMacrotask(): Promise<void> {
   return new Promise((resolve) => {
@@ -218,8 +237,12 @@ class CoordinatorBubble {
   private now = 0;
   private readonly epoch = realDate.UTC(2000, 0, 1);
   private readonly pending = new Set<string>();
+  // sentTo names the worker each pending message from the page went to.
+  private readonly sentTo = new Map<string, string>();
   private readonly alreadyDelivered = new Set<string>();
   private generation = 0;
+  // settledAt is when, in real time, a message was last sent or received.
+  private settledAt = realDate.now();
   private readonly idleWaiters: (() => void)[] = [];
   private readonly timers = new Map<string, VirtualTimerEntry>();
   private activeTimer: PageTimerEntry | null = null;
@@ -236,8 +259,13 @@ class CoordinatorBubble {
   private disposed = false;
   private restoreFns: (() => void)[] = [];
 
+  private firstError: { error: unknown } | null = null;
+
   constructor(onError: (err: unknown) => void) {
-    this.onError = onError;
+    this.onError = (err) => {
+      this.firstError ??= { error: err };
+      onError(err);
+    };
     this.bubbleId = `b${++bubbleSeq}_${Math.random().toString(36).slice(2, 10)}`;
     this.bc = new BroadcastChannel(`udone-synctest-${this.bubbleId}`);
     this.bc.onmessage = (ev: MessageEvent) => this.onBroadcast(parseBroadcastMessage(ev.data));
@@ -246,6 +274,7 @@ class CoordinatorBubble {
   private onSent(id: string | undefined): void {
     if (!id) return;
     this.generation++;
+    this.settledAt = realDate.now();
     if (this.alreadyDelivered.delete(id)) return;
     this.pending.add(id);
   }
@@ -253,6 +282,8 @@ class CoordinatorBubble {
   private onDelivered(id: string | undefined): void {
     if (!id) return;
     this.generation++;
+    this.settledAt = realDate.now();
+    this.sentTo.delete(id);
     if (!this.pending.delete(id)) {
       this.alreadyDelivered.add(id);
     }
@@ -714,7 +745,9 @@ class CoordinatorBubble {
         const { targetURL, tracked } = bubble.rewriteWorkerTarget(scriptURL, isModule, workerId, initId);
         if (tracked) bubble.onSent(initId);
         const w = options !== undefined ? new realWorker(targetURL, options) : new realWorker(targetURL);
+        const url = scriptName(scriptURL);
         bubble.workers.set(workerId, {
+          url,
           terminate: () => {
             if (realWorkerTerminate) realWorkerTerminate.call(w);
           },
@@ -730,7 +763,7 @@ class CoordinatorBubble {
           realWorkerAddEventListener.call(w, "error", (ev: Event) => {
             const errEv = ev as ErrorEvent;
             if (tracked) bubble.onDelivered(initId);
-            bubble.onError(errEv.error ?? new Error(errEv.message || "Worker error"));
+            bubble.onError(errEv.error ?? new Error(errEv.message || `Worker ${url} failed to load or run`));
           });
         }
         if (realWorkerPostMessage) {
@@ -741,6 +774,7 @@ class CoordinatorBubble {
           ): void {
             const msgId = `page:${++bubble.msgSeq}`;
             bubble.onSent(msgId);
+            bubble.sentTo.set(msgId, `worker ${url}`);
             const env: Envelope = { __udoneSynctest: bubble.bubbleId, msgId, now: bubble.now, payload: data };
             if (arguments.length >= 2) {
               workerPost.call(w, env, transferOrOptions as StructuredSerializeOptions);
@@ -826,6 +860,7 @@ class CoordinatorBubble {
           : new realSharedWorker(targetURL);
         bubble.trackedPorts.add(sw.port);
         bubble.workers.set(workerId, {
+          url: scriptName(scriptURL),
           terminate: () => {
             sw.port.close();
           },
@@ -1014,7 +1049,9 @@ class CoordinatorBubble {
   async wait(): Promise<void> {
     while (!this.disposed) {
       while (this.pending.size > 0 && !this.disposed) {
-        await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+        const left = this.settledAt + waitLimitMs - realDate.now();
+        if (left <= 0) throw this.stuck();
+        await this.idleWithin(left);
       }
       if (this.disposed) return;
       const gen = this.generation;
@@ -1083,6 +1120,37 @@ class CoordinatorBubble {
     await this.wait();
   }
 
+  // idleWithin resolves once nothing is pending, or after ms.
+  private idleWithin(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = realSetTimeout(resolve, ms);
+      this.idleWaiters.push(() => {
+        realClearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  // stuck is the error of a wait() during which nothing settled.
+  private stuck(): SynctestError {
+    const what = [...this.pending].map((id) => this.describePending(id)).join("; ");
+    let message = `synctest.wait(): nothing settled in ${waitLimitMs / 1000} s; still pending: ${what}`;
+    if (this.firstError !== null) message += `; the bubble's first error: ${errorText(this.firstError.error)}`;
+    return new SynctestError(message);
+  }
+
+  // describePending says what a pending id waits for: a worker to start, a
+  // timer in a worker, or a message from the page or a worker.
+  private describePending(id: string): string {
+    const [workerId, kind] = id.split(":");
+    if (workerId === "page") return `a message to ${this.sentTo.get(id) ?? "a MessagePort"}, not yet received`;
+    const url = this.workers.get(workerId)?.url;
+    const worker = url === undefined ? `worker ${workerId}` : `worker ${url}`;
+    if (kind === "init") return `${worker} to start`;
+    if (kind === "fire") return `a timer in ${worker}`;
+    return `a message from ${worker}, not yet received`;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -1103,6 +1171,7 @@ class CoordinatorBubble {
     this.blobMap.clear();
     this.timers.clear();
     this.pending.clear();
+    this.sentTo.clear();
     this.alreadyDelivered.clear();
     const waiters = this.idleWaiters.splice(0);
     for (const resolve of waiters) resolve();

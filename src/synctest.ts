@@ -745,8 +745,9 @@ class CoordinatorBubble {
         const { targetURL, tracked } = bubble.rewriteWorkerTarget(scriptURL, isModule, workerId, initId);
         if (tracked) bubble.onSent(initId);
         const w = options !== undefined ? new realWorker(targetURL, options) : new realWorker(targetURL);
+        const url = scriptName(scriptURL);
         bubble.workers.set(workerId, {
-          url: scriptName(scriptURL),
+          url,
           terminate: () => {
             if (realWorkerTerminate) realWorkerTerminate.call(w);
           },
@@ -762,7 +763,7 @@ class CoordinatorBubble {
           realWorkerAddEventListener.call(w, "error", (ev: Event) => {
             const errEv = ev as ErrorEvent;
             if (tracked) bubble.onDelivered(initId);
-            bubble.onError(errEv.error ?? new Error(errEv.message || `Worker ${scriptName(scriptURL)} failed to load or run`));
+            bubble.onError(errEv.error ?? new Error(errEv.message || `Worker ${url} failed to load or run`));
           });
         }
         if (realWorkerPostMessage) {
@@ -773,7 +774,7 @@ class CoordinatorBubble {
           ): void {
             const msgId = `page:${++bubble.msgSeq}`;
             bubble.onSent(msgId);
-            bubble.sentTo.set(msgId, `worker ${scriptName(scriptURL)}`);
+            bubble.sentTo.set(msgId, `worker ${url}`);
             const env: Envelope = { __udoneSynctest: bubble.bubbleId, msgId, now: bubble.now, payload: data };
             if (arguments.length >= 2) {
               workerPost.call(w, env, transferOrOptions as StructuredSerializeOptions);
